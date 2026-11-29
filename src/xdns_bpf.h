@@ -5,7 +5,7 @@
 
 #define XDNS_FNV1A_64_OFFSET 14695981039346656037ULL
 #define XDNS_FNV1A_64_PRIME  1099511628211ULL
-#define XDNS_MAX_DNS_ANSWERS 4
+#define XDNS_MAX_DNS_ANSWERS 3
 
 /* Session tracking key for DNS queries */
 struct xdns_session_key {
@@ -43,6 +43,31 @@ struct xdns_tcp_session_val {
     __u32 reserved;
 };
 
+/* Session tracking key for UDP transparent redirect (5-tuple) */
+struct xdns_udp_5tuple_key {
+    __u32 client_ip;     /* Network byte order */
+    __u32 orig_dst_ip;   /* Network byte order */
+    __u16 client_port;   /* Network byte order */
+    __u16 orig_dst_port; /* Network byte order */
+};
+
+/* Reverse-lookup value keyed by allocated mapped_sport */
+struct xdns_udp_nat_val {
+    __u32 client_ip;     /* Network byte order */
+    __u32 orig_dst_ip;   /* Network byte order */
+    __u16 client_port;   /* Network byte order */
+    __u16 orig_dst_port; /* Network byte order */
+    __u16 mapped_sport;  /* Network byte order */
+    __u16 pad;
+    __u64 timestamp;
+};
+
+/* LPM trie key for CIDR static redirect rules */
+struct xdns_cidr_key {
+    __u32 prefixlen;
+    __u32 addr;          /* Network byte order */
+};
+
 /* Host socket cookie tracking value for connect4 -> sockops -> getsockopt */
 struct xdns_cookie_val {
     __u32 orig_dst_ip;   /* Network byte order */
@@ -57,6 +82,9 @@ struct xdns_config {
     __u32 xkcp_tcp_ip;    /* Network byte order, e.g. 192.168.8.1 */
     __u16 xkcp_tcp_port;  /* Network byte order, e.g. 12345 */
     __u32 enabled;        /* 1 = active, 0 = bypass all */
+    __u32 xkcp_udp_ip;    /* Network byte order, e.g. 192.168.8.1 (0 = disabled) */
+    __u16 xkcp_udp_port;  /* Network byte order, e.g. 12346 */
+    __u16 udp_pad;
 };
 
 /* Operational statistics. DNS counters mean the same thing on TC and host:
@@ -73,6 +101,8 @@ struct xdns_stats {
     __u64 tcp_connections;
     __u64 tcp_packets;
     __u64 tcp_bytes;
+    __u64 udp_packets;
+    __u64 udp_bytes;
 };
 
 /* Per hijacked IPv4 address. Values are per-CPU and summed in userspace. */

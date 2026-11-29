@@ -266,6 +266,72 @@ static int cmd_del_domain(const char *domain, const char *file)
 
 static int cmd_add_ip(const char *ip_str, const char *ttl_str, const char *file)
 {
+    const char *slash = strchr(ip_str, '/');
+    if (slash) {
+        char ip_part[64];
+        size_t len = (size_t)(slash - ip_str);
+        if (len == 0 || len >= sizeof(ip_part)) {
+            fprintf(stderr, "Error: Invalid CIDR '%s'\n", ip_str);
+            return 1;
+        }
+        memcpy(ip_part, ip_str, len);
+        ip_part[len] = '\0';
+
+        struct in_addr in;
+        if (inet_pton(AF_INET, ip_part, &in) != 1) {
+            fprintf(stderr, "Error: Invalid IPv4 CIDR '%s'\n", ip_str);
+            return 1;
+        }
+        char *endptr = NULL;
+        long pfx = strtol(slash + 1, &endptr, 10);
+        if (*endptr != '\0' || pfx < 0 || pfx > 32) {
+            fprintf(stderr, "Error: Invalid prefix length in '%s'\n", ip_str);
+            return 1;
+        }
+
+        int cfd = bpf_open_map("xdns_cidr_set");
+        if (cfd < 0) {
+            perror("Failed to open xdns_cidr_set map");
+            return 1;
+        }
+        struct xdns_cidr_key ckey = {
+            .prefixlen = (__u32)pfx,
+            .addr = in.s_addr,
+        };
+        __u8 val = 1;
+        if (bpf_map_update(cfd, &ckey, &val, BPF_ANY) < 0) {
+            perror("Failed to update xdns_cidr_set map");
+            close(cfd);
+            return 1;
+        }
+        close(cfd);
+        printf("Kernel: Activated redirect CIDR '%s' (permanent)\n", ip_str);
+        if (file && file[0] != '\0') {
+            int already = 0;
+            FILE *fp = fopen(file, "r");
+            if (fp) {
+                char line[256];
+                while (fgets(line, sizeof(line), fp)) {
+                    char ex[64];
+                    if (sscanf(line, "%63s", ex) == 1 && strcmp(ex, ip_str) == 0) {
+                        already = 1;
+                        break;
+                    }
+                }
+                fclose(fp);
+            }
+            if (!already) {
+                fp = fopen(file, "a");
+                if (fp) {
+                    fprintf(fp, "%s\n", ip_str);
+                    fclose(fp);
+                    printf("File  : Appended '%s' to %s\n", ip_str, file);
+                }
+            }
+        }
+        return 0;
+    }
+
     struct in_addr in;
     if (inet_pton(AF_INET, ip_str, &in) != 1) {
         fprintf(stderr, "Error: Invalid IPv4 address '%s'\n", ip_str);
@@ -461,6 +527,11 @@ static int cmd_load_ips(const char *file)
         char ip_str[64];
         if (sscanf(line, "%63s", ip_str) != 1 || ip_str[0] == '#' || ip_str[0] == '\0')
             continue;
+        const char *slash = strchr(ip_str, '/');
+        if (slash) {
+            cmd_add_ip(ip_str, NULL, NULL);
+            continue;
+        }
         struct in_addr in;
         if (inet_pton(AF_INET, ip_str, &in) == 1) {
             int dup = 0;
@@ -1020,7 +1091,7 @@ static int cmd_list_sessions(void)
     return 0;
 }
 
-static int cmd_set_config(const char *dns_ep, const char *tcp_ep, int enabled)
+static int cmd_set_config(const char *dns_ep, const char *tcp_ep, int enabled, const char *udp_ep)
 {
     int fd = bpf_open_map("xdns_config_map");
     if (fd < 0) {
@@ -1054,6 +1125,19 @@ static int cmd_set_config(const char *dns_ep, const char *tcp_ep, int enabled)
         cfg.xkcp_tcp_port = htons(12345);
     }
     inet_pton(AF_INET, buf, &cfg.xkcp_tcp_ip);
+
+    /* Parse optional udp_ep (e.g. 192.168.8.1:12346) */
+    if (udp_ep && udp_ep[0] != '\0') {
+        snprintf(buf, sizeof(buf), "%s", udp_ep);
+        colon = strchr(buf, ':');
+        if (colon) {
+            *colon = '\0';
+            cfg.xkcp_udp_port = htons(atoi(colon + 1));
+        } else {
+            cfg.xkcp_udp_port = htons(12346);
+        }
+        inet_pton(AF_INET, buf, &cfg.xkcp_udp_ip);
+    }
 
     __u32 key = 0;
     if (bpf_map_update(fd, &key, &cfg, BPF_ANY) < 0) {
@@ -1160,6 +1244,8 @@ static int cmd_stats(void)
         total.tcp_connections += stats_arr[i].tcp_connections;
         total.tcp_packets += stats_arr[i].tcp_packets;
         total.tcp_bytes += stats_arr[i].tcp_bytes;
+        total.udp_packets += stats_arr[i].udp_packets;
+        total.udp_bytes += stats_arr[i].udp_bytes;
     }
     free(stats_arr);
     close(fd);
@@ -1172,6 +1258,8 @@ static int cmd_stats(void)
     printf("  TCP Connections Steered  : %llu\n", (unsigned long long)total.tcp_connections);
     printf("  TCP Packets Steered      : %llu\n", (unsigned long long)total.tcp_packets);
     printf("  TCP Bytes Steered        : %llu\n", (unsigned long long)total.tcp_bytes);
+    printf("  UDP Packets Steered      : %llu\n", (unsigned long long)total.udp_packets);
+    printf("  UDP Bytes Steered        : %llu\n", (unsigned long long)total.udp_bytes);
     printf("======================================================\n");
     return 0;
 }
@@ -1291,7 +1379,8 @@ int main(int argc, char **argv)
         return cmd_list_sessions();
     } else if (strcmp(argv[1], "set-config") == 0 && argc >= 4) {
         int enabled = (argc >= 5) ? atoi(argv[4]) : 1;
-        return cmd_set_config(argv[2], argv[3], enabled);
+        const char *udp_ep = (argc >= 6) ? argv[5] : NULL;
+        return cmd_set_config(argv[2], argv[3], enabled, udp_ep);
     } else if (strcmp(argv[1], "host-start") == 0) {
         return cmd_host_start(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
     } else if (strcmp(argv[1], "host-stop") == 0) {

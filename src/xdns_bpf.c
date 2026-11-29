@@ -62,6 +62,57 @@ struct {
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } xdns_ip_set SEC(".maps");
 
+/* Static CIDR set: LPM trie of IPv4 prefixes -> 1 */
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, 512);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct xdns_cidr_key);
+    __type(value, __u8);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdns_cidr_set SEC(".maps");
+
+/* UDP 5-tuple -> allocated mapped_sport (network byte order) */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct xdns_udp_5tuple_key);
+    __type(value, __u16);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdns_udp_5tuple SEC(".maps");
+
+/* UDP reverse map: mapped_sport (network byte order) -> original 5-tuple */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __u16);
+    __type(value, struct xdns_udp_nat_val);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdns_udp_rev_map SEC(".maps");
+
+/* Monotonic port sequence counter for UDP mapped_sport allocation */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdns_udp_port_seq SEC(".maps");
+
+static __always_inline int is_proxied_ipv4(__u32 dst_ip, __u64 now)
+{
+    __u64 *expire_ts = bpf_map_lookup_elem(&xdns_ip_set, &dst_ip);
+    if (expire_ts && now < *expire_ts)
+        return 1;
+
+    struct xdns_cidr_key ckey = {
+        .prefixlen = 32,
+        .addr = dst_ip,
+    };
+    __u8 *cidr_hit = bpf_map_lookup_elem(&xdns_cidr_set, &ckey);
+    return cidr_hit ? 1 : 0;
+}
+
 /* Config map */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -239,6 +290,148 @@ static __always_inline void account_ip(__u32 ip, __u32 bytes, int new_conn)
         t->connections++;
 }
 
+static __noinline int handle_udp_outbound_nat(struct __sk_buff *skb, struct xdns_config *cfg)
+{
+    void *data = (void *)(long)skb->data;
+    void *data_end = (void *)(long)skb->data_end;
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end)
+        return TC_ACT_UNSPEC;
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end)
+        return TC_ACT_UNSPEC;
+    struct udphdr *udp = (void *)((char *)ip + (ip->ihl * 4));
+    if ((void *)(udp + 1) > data_end)
+        return TC_ACT_UNSPEC;
+
+    if (!cfg->xkcp_udp_ip || !cfg->xkcp_udp_port || ip->daddr == cfg->xkcp_udp_ip)
+        return TC_ACT_UNSPEC;
+
+    __u64 now = bpf_ktime_get_ns();
+    if (!is_proxied_ipv4(ip->daddr, now))
+        return TC_ACT_UNSPEC;
+
+    struct xdns_udp_5tuple_key ukey = {
+        .client_ip = ip->saddr,
+        .orig_dst_ip = ip->daddr,
+        .client_port = udp->source,
+        .orig_dst_port = udp->dest,
+    };
+    __u16 *existing_port = bpf_map_lookup_elem(&xdns_udp_5tuple, &ukey);
+    __u16 mapped_sport = 0;
+
+    if (existing_port) {
+        mapped_sport = *existing_port;
+    } else {
+        __u32 rnd = bpf_get_prandom_u32();
+        mapped_sport = bpf_htons((__u16)(20000 + (rnd % 40000)));
+        if (bpf_map_lookup_elem(&xdns_udp_rev_map, &mapped_sport))
+            mapped_sport = bpf_htons((__u16)(20000 + ((rnd + 1) % 40000)));
+        bpf_map_update_elem(&xdns_udp_5tuple, &ukey, &mapped_sport, BPF_ANY);
+    }
+
+    struct xdns_udp_nat_val nval = {
+        .client_ip = ip->saddr,
+        .orig_dst_ip = ip->daddr,
+        .client_port = udp->source,
+        .orig_dst_port = udp->dest,
+        .mapped_sport = mapped_sport,
+        .pad = 0,
+        .timestamp = now,
+    };
+    bpf_map_update_elem(&xdns_udp_rev_map, &mapped_sport, &nval, BPF_ANY);
+
+    struct xdns_stats *stats = stats_slot();
+    if (stats) {
+        stats->udp_packets++;
+        stats->udp_bytes += bpf_ntohs(ip->tot_len);
+    }
+    account_ip(ip->daddr, bpf_ntohs(ip->tot_len), existing_port ? 0 : 1);
+
+    __u32 udp_offset = sizeof(struct ethhdr) + (ip->ihl * 4);
+    __u32 old_daddr = ip->daddr;
+    __u32 new_daddr = cfg->xkcp_udp_ip;
+    __u16 old_sport = udp->source;
+    __u16 old_dport = udp->dest;
+    __u16 new_dport = cfg->xkcp_udp_port;
+    int has_csum = (udp->check != 0);
+
+    ip->daddr = new_daddr;
+    udp->source = mapped_sport;
+    udp->dest = new_dport;
+
+    bpf_l3_csum_replace(skb, sizeof(struct ethhdr) + offsetof(struct iphdr, check),
+                        old_daddr, new_daddr, 4);
+    if (has_csum) {
+        bpf_l4_csum_replace(skb, udp_offset + offsetof(struct udphdr, check),
+                            old_daddr, new_daddr, 4 | BPF_F_PSEUDO_HDR | BPF_F_MARK_MANGLED_0);
+        bpf_l4_csum_replace(skb, udp_offset + offsetof(struct udphdr, check),
+                            old_sport, mapped_sport, 2 | BPF_F_MARK_MANGLED_0);
+        bpf_l4_csum_replace(skb, udp_offset + offsetof(struct udphdr, check),
+                            old_dport, new_dport, 2 | BPF_F_MARK_MANGLED_0);
+    }
+    return TC_ACT_UNSPEC;
+}
+
+static __noinline int handle_udp_inbound_nat(struct __sk_buff *skb)
+{
+    void *data = (void *)(long)skb->data;
+    void *data_end = (void *)(long)skb->data_end;
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end)
+        return TC_ACT_UNSPEC;
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end)
+        return TC_ACT_UNSPEC;
+    struct udphdr *udp = (void *)((char *)ip + (ip->ihl * 4));
+    if ((void *)(udp + 1) > data_end)
+        return TC_ACT_UNSPEC;
+
+    __u32 cfg_key = 0;
+    struct xdns_config *cfg = bpf_map_lookup_elem(&xdns_config_map, &cfg_key);
+    if (!cfg || !cfg->xkcp_udp_ip || !cfg->xkcp_udp_port ||
+        ip->saddr != cfg->xkcp_udp_ip || udp->source != cfg->xkcp_udp_port)
+        return TC_ACT_UNSPEC;
+
+    __u16 mapped_sport = udp->dest;
+    struct xdns_udp_nat_val *nval = bpf_map_lookup_elem(&xdns_udp_rev_map, &mapped_sport);
+    if (!nval || nval->client_ip != ip->daddr)
+        return TC_ACT_UNSPEC;
+
+    struct xdns_stats *stats = stats_slot();
+    if (stats) {
+        stats->udp_packets++;
+        stats->udp_bytes += bpf_ntohs(ip->tot_len);
+    }
+    account_ip(nval->orig_dst_ip, bpf_ntohs(ip->tot_len), 0);
+
+    __u32 udp_offset = sizeof(struct ethhdr) + (ip->ihl * 4);
+    __u32 old_saddr = ip->saddr;
+    __u32 new_saddr = nval->orig_dst_ip;
+    __u16 old_sport = udp->source;
+    __u16 new_sport = nval->orig_dst_port;
+    __u16 old_dport = udp->dest;
+    __u16 new_dport = nval->client_port;
+    int has_csum = (udp->check != 0);
+
+    ip->saddr = new_saddr;
+    udp->source = new_sport;
+    udp->dest = new_dport;
+
+    bpf_l3_csum_replace(skb, sizeof(struct ethhdr) + offsetof(struct iphdr, check),
+                        old_saddr, new_saddr, 4);
+    if (has_csum) {
+        bpf_l4_csum_replace(skb, udp_offset + offsetof(struct udphdr, check),
+                            old_saddr, new_saddr, 4 | BPF_F_PSEUDO_HDR | BPF_F_MARK_MANGLED_0);
+        bpf_l4_csum_replace(skb, udp_offset + offsetof(struct udphdr, check),
+                            old_sport, new_sport, 2 | BPF_F_MARK_MANGLED_0);
+        bpf_l4_csum_replace(skb, udp_offset + offsetof(struct udphdr, check),
+                            old_dport, new_dport, 2 | BPF_F_MARK_MANGLED_0);
+    }
+    return TC_ACT_UNSPEC;
+}
+
+
 /*
  * Process outbound traffic (Client requests):
  * - DNS query interception and DNAT redirect to xkcptun DNS port
@@ -325,6 +518,8 @@ static __always_inline int process_outbound(struct __sk_buff *skb)
                 }
                 if (stats) stats->dns_queries_passed++;
             }
+        } else {
+            return handle_udp_outbound_nat(skb, cfg);
         }
     }
 
@@ -349,10 +544,9 @@ static __always_inline int process_outbound(struct __sk_buff *skb)
              * Always verify destination IP against dynamic xdns_ip_set.
              */
             __u32 dst_ip = ip->daddr;
-            __u64 *expire_ts = bpf_map_lookup_elem(&xdns_ip_set, &dst_ip);
             __u64 now = bpf_ktime_get_ns();
 
-            if (expire_ts && now < *expire_ts) {
+            if (is_proxied_ipv4(dst_ip, now)) {
                 if (stats) stats->tcp_connections++;
                 account_ip(ip->daddr, bpf_ntohs(ip->tot_len), 1);
 
@@ -486,6 +680,7 @@ static __always_inline int process_inbound(struct __sk_buff *skb)
                     ptr += 4;
 
                     /* Parse Answer RRs in loop (up to XDNS_MAX_DNS_ANSWERS) to support CNAME chains and multi-A records */
+                    #pragma unroll
                     for (int a = 0; a < XDNS_MAX_DNS_ANSWERS; a++) {
                         if (a >= ancount) break;
                         if ((void *)(ptr + 2) > data_end) break;
@@ -586,6 +781,8 @@ static __always_inline int process_inbound(struct __sk_buff *skb)
                 }
                 if (stats) stats->dns_forward_failed++;
             }
+        } else {
+            return handle_udp_inbound_nat(skb);
         }
     }
 
