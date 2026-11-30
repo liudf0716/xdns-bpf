@@ -5,7 +5,7 @@
 
 #define XDNS_FNV1A_64_OFFSET 14695981039346656037ULL
 #define XDNS_FNV1A_64_PRIME  1099511628211ULL
-#define XDNS_MAX_DNS_ANSWERS 3
+#define XDNS_MAX_DNS_ANSWERS 8
 
 /* Session tracking key for DNS queries */
 struct xdns_session_key {
@@ -18,6 +18,7 @@ struct xdns_session_key {
 struct xdns_session_val {
     __u32 orig_dst_ip;
     __u16 orig_dst_port;
+    __u16 pad;
     __u64 timestamp;
     __u64 name_hash; /* FNV-1a of the proxy-list name that matched */
 };
@@ -79,8 +80,10 @@ struct xdns_cookie_val {
 struct xdns_config {
     __u32 xkcp_dns_ip;    /* Network byte order, e.g. 127.0.0.1 */
     __u16 xkcp_dns_port;  /* Network byte order, e.g. 5353 */
+    __u16 dns_pad;
     __u32 xkcp_tcp_ip;    /* Network byte order, e.g. 192.168.8.1 */
     __u16 xkcp_tcp_port;  /* Network byte order, e.g. 12345 */
+    __u16 tcp_pad;
     __u32 enabled;        /* 1 = active, 0 = bypass all */
     __u32 xkcp_udp_ip;    /* Network byte order, e.g. 192.168.8.1 (0 = disabled) */
     __u16 xkcp_udp_port;  /* Network byte order, e.g. 12346 */
