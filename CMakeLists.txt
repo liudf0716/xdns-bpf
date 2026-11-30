@@ -39,3 +39,11 @@ if (XDNS_BUILD_BPF)
 endif()
 
 install(TARGETS xdns-ctl DESTINATION bin)
+
+option(BUILD_TESTING "Build unit tests" OFF)
+if (BUILD_TESTING)
+    enable_testing()
+    add_executable(test_xdns tests/test_xdns.c)
+    target_compile_options(test_xdns PRIVATE -Wall -Wextra)
+    add_test(NAME xdns COMMAND test_xdns)
+endif()
