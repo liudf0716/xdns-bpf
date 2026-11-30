@@ -10,6 +10,12 @@
 
 #include "xdns_bpf.h"
 
+/* Avoid kernel header `noinline` macro expanding inside __attribute__((noinline)) */
+#ifdef __noinline
+#undef __noinline
+#define __noinline __attribute__((__noinline__))
+#endif
+
 #ifndef LIBBPF_PIN_BY_NAME
 #define LIBBPF_PIN_BY_NAME 1
 #endif
